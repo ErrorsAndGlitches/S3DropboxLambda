@@ -1,5 +1,6 @@
 //! Reads the build's zip (PDFs plus a `.manifest`) and decides what changed.
 
+use crate::dbx_files::MAX_UPLOAD_BYTES;
 use crate::manifest::{Manifest, MANIFEST_FILENAME};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashSet;
@@ -91,13 +92,15 @@ impl DossierArtifact {
             .ok_or_else(|| anyhow!("Did not find '{MANIFEST_FILENAME}' file in zip file"))?;
         let manifest =
             Manifest::parse(&manifest_data).context("the zip's .manifest is not valid")?;
-        let mut seen = HashSet::new();
+        // Dropbox paths are case-insensitive, so names are compared case-folded.
+        let fold = |name: &str| name.to_lowercase();
+        let mut zip_names = HashSet::new();
         for entry in &pdf_files {
-            if !seen.insert(entry.filename.as_str()) {
+            if !zip_names.insert(fold(&entry.filename)) {
                 bail!("the zip contains {} more than once", entry.filename);
             }
         }
-        seen.clear();
+        let mut names = HashSet::new();
         for state in &manifest.file_states {
             if !is_valid_pdf_path(&state.filename) {
                 bail!(
@@ -105,8 +108,34 @@ impl DossierArtifact {
                     state.filename
                 );
             }
-            if !seen.insert(state.filename.as_str()) {
+            if !names.insert(fold(&state.filename)) {
                 bail!("the manifest lists {} more than once", state.filename);
+            }
+            if !zip_names.contains(&fold(&state.filename)) {
+                bail!(
+                    "the manifest lists {} but the zip has no such PDF",
+                    state.filename
+                );
+            }
+            if let Some(big) = pdf_files
+                .iter()
+                .find(|e| e.filename == state.filename && e.data.len() > MAX_UPLOAD_BYTES)
+            {
+                bail!(
+                    "{} is {} bytes; Dropbox accepts at most {MAX_UPLOAD_BYTES} bytes per upload",
+                    big.filename,
+                    big.data.len()
+                );
+            }
+        }
+        // A name may not also be a folder of another name (`a.pdf` and `a.pdf/b.pdf`).
+        for name in &names {
+            let mut prefix = name.as_str();
+            while let Some((parent, _)) = prefix.rsplit_once('/') {
+                if names.contains(parent) {
+                    bail!("the manifest uses {parent} both as a file and as a folder");
+                }
+                prefix = parent;
             }
         }
         Ok(DossierArtifact {
@@ -298,6 +327,39 @@ mod tests {
     fn duplicate_names_reject_the_zip() {
         assert!(artifact_with_manifest(&["a.pdf", "a.pdf"], &["a.pdf"]).is_err());
         assert!(artifact_with_manifest(&["a.pdf"], &["a.pdf", "a.pdf"]).is_err());
+    }
+
+    #[test]
+    fn names_differing_only_in_case_are_duplicates() {
+        assert!(artifact_with_manifest(&["A.pdf", "a.pdf"], &["A.pdf", "a.pdf"]).is_err());
+        assert!(artifact_with_manifest(&["a.pdf"], &["A.pdf", "a.pdf"]).is_err());
+    }
+
+    #[test]
+    fn a_name_used_as_both_file_and_folder_rejects_the_zip() {
+        assert!(
+            artifact_with_manifest(&["a.pdf", "a.pdf/b.pdf"], &["a.pdf", "a.pdf/b.pdf"]).is_err()
+        );
+        assert!(artifact_with_manifest(&["d/a.pdf", "d/b.pdf"], &["d/a.pdf", "d/b.pdf"]).is_ok());
+    }
+
+    #[test]
+    fn a_manifest_entry_without_its_pdf_rejects_the_zip() {
+        // Otherwise the entry's md5 would be recorded and the PDF never published.
+        let err = artifact_with_manifest(&["a.pdf", "b.pdf"], &["a.pdf"]).unwrap_err();
+        assert!(err.to_string().contains("b.pdf"), "{err}");
+    }
+
+    #[test]
+    fn a_pdf_over_the_upload_limit_rejects_the_zip_before_anything_is_changed() {
+        let entries = vec![
+            ZipFileEntry::new("big.pdf", vec![0u8; MAX_UPLOAD_BYTES + 1]),
+            ZipFileEntry::new(
+                ".manifest",
+                r#"{"fileStates":[{"filename":"big.pdf","md5sum":"m"}]}"#,
+            ),
+        ];
+        assert!(DossierArtifact::from_entries(entries).is_err());
     }
 
     #[test]

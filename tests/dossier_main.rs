@@ -242,3 +242,26 @@ async fn first_run_without_a_dropbox_manifest_uploads_everything() {
         .unwrap();
     assert_eq!((summary.deleted, summary.uploaded), (0, 4));
 }
+
+#[tokio::test]
+async fn a_rejected_zip_changes_nothing_in_dropbox() {
+    // The manifest names a PDF the zip does not contain, so the run must stop before deletes.
+    struct BadZip;
+    #[async_trait]
+    impl ZipSource for BadZip {
+        async fn fetch_zip(&self, _: &str, _: &str) -> Result<Vec<u8>> {
+            use std::io::Write;
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let o = zip::write::SimpleFileOptions::default();
+            w.start_file(".manifest", o).unwrap();
+            w.write_all(br#"{"fileStates":[{"filename":"missing.pdf","md5sum":"m"}]}"#)
+                .unwrap();
+            Ok(w.finish().unwrap().into_inner())
+        }
+    }
+    let publisher = Recorder::default();
+    assert!(update(&BadZip, &publisher, &current_manifest(), "b", "k")
+        .await
+        .is_err());
+    assert!(publisher.events.lock().unwrap().is_empty());
+}

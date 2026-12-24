@@ -7,6 +7,9 @@ use crate::secret::Secret;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 
+/// Largest compressed zip the Lambda downloads (it is held in memory).
+pub const MAX_ZIP_BYTES: u64 = 256 * 1024 * 1024;
+
 pub struct S3ZipSource {
     client: aws_sdk_s3::Client,
 }
@@ -33,6 +36,15 @@ impl ZipSource for S3ZipSource {
                     aws_sdk_s3::error::DisplayErrorContext(e)
                 )
             })?;
+        if let Some(length) = object.content_length {
+            if length < 0 || length as u64 > MAX_ZIP_BYTES {
+                anyhow::bail!(
+                    "the zip is {length} bytes; at most {MAX_ZIP_BYTES} bytes are accepted"
+                );
+            }
+        } else {
+            anyhow::bail!("S3 did not report the size of the zip");
+        }
         let bytes = object
             .body
             .collect()

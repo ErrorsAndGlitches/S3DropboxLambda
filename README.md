@@ -52,7 +52,7 @@ IAM the execution role needs (and nothing else for AWS):
 * CloudWatch Logs on its own log group.
 
 The Lambda needs outbound HTTPS to `api.dropbox.com`, `api.dropboxapi.com` and `content.dropboxapi.com`. Memory: the
-zip is held in memory (at most 256 MiB uncompressed is accepted, and a zip near that needs about 1 GB), so start at 512 MB for typical zips. The Dropbox app needs the scopes `files.metadata.read`,
+zip is held in memory (a zip over 256 MiB, or over 256 MiB once decompressed, is rejected; one near those limits needs about 1 GB), so start at 512 MB for typical zips. Each PDF must be at most 150 MiB, the Dropbox single-request limit. The Dropbox app needs the scopes `files.metadata.read`,
 `files.metadata.write`, `files.content.read` and `files.content.write` (access type: App folder).
 
 [Amazon S3 Event Notifications]: http://docs.aws.amazon.com/AmazonS3/latest/dev/NotificationHowTo.html

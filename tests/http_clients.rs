@@ -419,3 +419,38 @@ async fn finish_batch_is_retried_after_a_rate_limit() {
         .unwrap();
     assert_eq!(results, vec![FinishResult::Committed]);
 }
+
+#[tokio::test]
+async fn finish_batch_is_not_retried_after_a_timeout_but_idempotent_calls_are() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/2/files/upload_session/finish_batch_v2"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(500)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/2/files/delete_v2"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(500)))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let d = HttpDropbox::with_endpoints(
+        client,
+        AccessToken::new(TOKEN),
+        &server.uri(),
+        &server.uri(),
+        quick_retry(),
+    );
+    let entry = FinishEntry {
+        session_id: "S".into(),
+        offset: 1,
+        path: "/a.pdf".into(),
+    };
+    assert!(d.upload_session_finish_batch(&[entry]).await.is_err());
+    assert!(d.delete("/a.pdf").await.is_err());
+}

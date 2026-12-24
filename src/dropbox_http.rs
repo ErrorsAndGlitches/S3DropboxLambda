@@ -17,7 +17,8 @@ pub const TOKEN_URL: &str = "https://api.dropbox.com/oauth2/token";
 
 const API_ARG: HeaderName = HeaderName::from_static("dropbox-api-arg");
 
-/// Retry on HTTP 429, 5xx and connection failures with exponential backoff.
+/// Exponential backoff for transient failures. Which failures are retried depends on whether
+/// the call is idempotent; see `send_with_retry`.
 #[derive(Debug, Clone)]
 pub struct RetryPolicy {
     pub max_attempts: u32,
