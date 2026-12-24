@@ -92,11 +92,12 @@ impl DossierArtifact {
             .ok_or_else(|| anyhow!("Did not find '{MANIFEST_FILENAME}' file in zip file"))?;
         let manifest =
             Manifest::parse(&manifest_data).context("the zip's .manifest is not valid")?;
-        // Dropbox paths are case-insensitive, so names are compared case-folded.
+        // Identity rule: a manifest entry is paired with the zip entry of exactly the same name.
+        // Case-folded names are used only to detect names Dropbox would treat as one path.
         let fold = |name: &str| name.to_lowercase();
-        let mut zip_names = HashSet::new();
+        let mut zip_folded = HashSet::new();
         for entry in &pdf_files {
-            if !zip_names.insert(fold(&entry.filename)) {
+            if !zip_folded.insert(fold(&entry.filename)) {
                 bail!("the zip contains {} more than once", entry.filename);
             }
         }
@@ -111,20 +112,17 @@ impl DossierArtifact {
             if !names.insert(fold(&state.filename)) {
                 bail!("the manifest lists {} more than once", state.filename);
             }
-            if !zip_names.contains(&fold(&state.filename)) {
+            let Some(pdf) = pdf_files.iter().find(|e| e.filename == state.filename) else {
                 bail!(
-                    "the manifest lists {} but the zip has no such PDF",
+                    "the manifest lists {} but the zip has no PDF with exactly that name",
                     state.filename
                 );
-            }
-            if let Some(big) = pdf_files
-                .iter()
-                .find(|e| e.filename == state.filename && e.data.len() > MAX_UPLOAD_BYTES)
-            {
+            };
+            if pdf.data.len() > MAX_UPLOAD_BYTES {
                 bail!(
                     "{} is {} bytes; Dropbox accepts at most {MAX_UPLOAD_BYTES} bytes per upload",
-                    big.filename,
-                    big.data.len()
+                    pdf.filename,
+                    pdf.data.len()
                 );
             }
         }
@@ -172,9 +170,11 @@ impl DossierArtifact {
             .collect()
     }
 
-    /// PDFs whose manifest entry is new or changed, in zip order.
+    /// PDFs whose manifest entry is new or changed, in zip order. `from_entries` guarantees each
+    /// manifest name has exactly one zip entry of the same name, so this returns one entry per
+    /// changed manifest entry; `dossier_main::update` asserts that before writing the manifest.
     pub fn zip_file_entries_to_update(&self, old_manifest: &Manifest) -> Vec<&ZipFileEntry> {
-        let to_update: Vec<String> = self
+        let to_update: HashSet<String> = self
             .manifest
             .files_to_update(old_manifest)
             .into_iter()
@@ -348,6 +348,12 @@ mod tests {
         // Otherwise the entry's md5 would be recorded and the PDF never published.
         let err = artifact_with_manifest(&["a.pdf", "b.pdf"], &["a.pdf"]).unwrap_err();
         assert!(err.to_string().contains("b.pdf"), "{err}");
+    }
+
+    #[test]
+    fn a_manifest_name_that_matches_a_pdf_only_by_case_rejects_the_zip() {
+        let err = artifact_with_manifest(&["Report.pdf"], &["report.pdf"]).unwrap_err();
+        assert!(err.to_string().contains("Report.pdf"), "{err}");
     }
 
     #[test]
