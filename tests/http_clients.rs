@@ -373,3 +373,49 @@ async fn an_error_that_echoes_the_access_token_is_scrubbed() {
     assert!(!text.contains(TOKEN), "{text}");
     assert!(text.contains("[REDACTED]"), "{text}");
 }
+
+#[tokio::test]
+async fn finish_batch_is_not_retried_after_a_server_error_because_it_may_have_committed() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/2/files/upload_session/finish_batch_v2"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let entry = FinishEntry {
+        session_id: "S".into(),
+        offset: 1,
+        path: "/a.pdf".into(),
+    };
+    assert!(dbx(&server)
+        .upload_session_finish_batch(&[entry])
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn finish_batch_is_retried_after_a_rate_limit() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"entries": [{".tag": "success"}]})),
+        )
+        .mount(&server)
+        .await;
+    let entry = FinishEntry {
+        session_id: "S".into(),
+        offset: 1,
+        path: "/a.pdf".into(),
+    };
+    let results = dbx(&server)
+        .upload_session_finish_batch(&[entry])
+        .await
+        .unwrap();
+    assert_eq!(results, vec![FinishResult::Committed]);
+}

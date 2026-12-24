@@ -63,8 +63,13 @@ pub fn build_http_client() -> Result<Client> {
 
 /// Sends the request built by `build`, retrying transient failures. The final response is
 /// returned whatever its status; the caller maps errors.
+///
+/// With `idempotent == false` (a call that may have taken effect even though its response
+/// was lost) only 429 and connection failures, which cannot have reached the server's
+/// handler, are retried; a timeout or a 5xx is returned as the failure.
 async fn send_with_retry(
     policy: &RetryPolicy,
+    idempotent: bool,
     build: impl Fn() -> RequestBuilder,
 ) -> Result<Response, String> {
     let mut attempt = 1;
@@ -72,7 +77,8 @@ async fn send_with_retry(
         match build().send().await {
             Ok(response) => {
                 let status = response.status();
-                let transient = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+                let transient = status == StatusCode::TOO_MANY_REQUESTS
+                    || (idempotent && status.is_server_error());
                 if transient && attempt < policy.max_attempts {
                     let retry_after = response
                         .headers()
@@ -88,7 +94,8 @@ async fn send_with_retry(
                 return Ok(response);
             }
             Err(e) => {
-                let transient = e.is_connect() || e.is_timeout() || e.is_request();
+                let transient =
+                    e.is_connect() || (idempotent && (e.is_timeout() || e.is_request()));
                 if transient && attempt < policy.max_attempts {
                     tracing::warn!(
                         "Dropbox request failed ({e}); retrying (attempt {attempt})",
@@ -120,7 +127,7 @@ fn error_summary(body: &str) -> Option<String> {
 pub fn api_arg_json(value: &Value) -> String {
     let mut out = String::new();
     for c in value.to_string().chars() {
-        if c.is_ascii() {
+        if c.is_ascii() && c != '\u{7f}' {
             out.push(c);
         } else {
             let mut units = [0u16; 2];
@@ -180,10 +187,16 @@ impl HttpDropbox {
         }))
     }
 
-    async fn call(&self, build: impl Fn() -> RequestBuilder) -> Result<Response, DbxError> {
-        let response = send_with_retry(&self.retry, || build().bearer_auth(self.token.expose()))
-            .await
-            .map_err(|m| DbxError::Other(self.scrub(m)))?;
+    async fn call(
+        &self,
+        idempotent: bool,
+        build: impl Fn() -> RequestBuilder,
+    ) -> Result<Response, DbxError> {
+        let response = send_with_retry(&self.retry, idempotent, || {
+            build().bearer_auth(self.token.expose())
+        })
+        .await
+        .map_err(|m| DbxError::Other(self.scrub(m)))?;
         if response.status().is_success() {
             Ok(response)
         } else {
@@ -191,9 +204,11 @@ impl HttpDropbox {
         }
     }
 
-    async fn rpc(&self, path: &str, body: &Value) -> Result<Value, DbxError> {
+    async fn rpc(&self, path: &str, body: &Value, idempotent: bool) -> Result<Value, DbxError> {
         let url = format!("{}{path}", self.api_url);
-        let response = self.call(|| self.client.post(&url).json(body)).await?;
+        let response = self
+            .call(idempotent, || self.client.post(&url).json(body))
+            .await?;
         response.json::<Value>().await.map_err(|_| {
             DbxError::Other(format!("Dropbox returned an unreadable response to {path}"))
         })
@@ -208,7 +223,7 @@ impl HttpDropbox {
         let url = format!("{}{path}", self.content_url);
         let arg_header = HeaderValue::from_str(&api_arg_json(arg))
             .map_err(|_| DbxError::Other("invalid Dropbox-API-Arg".to_string()))?;
-        self.call(|| {
+        self.call(true, || {
             let request = self
                 .client
                 .post(&url)
@@ -285,7 +300,7 @@ impl DropboxApi for HttpDropbox {
             })).collect::<Vec<_>>()
         });
         let value = self
-            .rpc("/2/files/upload_session/finish_batch_v2", &body)
+            .rpc("/2/files/upload_session/finish_batch_v2", &body, false)
             .await?;
         let results = value
             .get("entries")
@@ -311,7 +326,7 @@ impl DropboxApi for HttpDropbox {
     }
 
     async fn delete(&self, path: &str) -> Result<(), DbxError> {
-        self.rpc("/2/files/delete_v2", &json!({ "path": path }))
+        self.rpc("/2/files/delete_v2", &json!({ "path": path }), true)
             .await
             .map(|_| ())
     }
@@ -319,7 +334,7 @@ impl DropboxApi for HttpDropbox {
     async fn list_folder(&self, path: &str) -> Result<FolderPage, DbxError> {
         folder_page(
             &self
-                .rpc("/2/files/list_folder", &json!({ "path": path }))
+                .rpc("/2/files/list_folder", &json!({ "path": path }), true)
                 .await?,
         )
     }
@@ -330,6 +345,7 @@ impl DropboxApi for HttpDropbox {
                 .rpc(
                     "/2/files/list_folder/continue",
                     &json!({ "cursor": cursor }),
+                    true,
                 )
                 .await?,
         )
@@ -386,7 +402,7 @@ impl TokenRefresher for HttpTokenRefresher {
             &credential.refresh_token,
         ];
         let clean = |m: String| scrub(&m, &secrets);
-        let response = send_with_retry(&self.retry, || {
+        let response = send_with_retry(&self.retry, true, || {
             self.client
                 .post(&self.token_url)
                 .basic_auth(
@@ -426,12 +442,12 @@ mod tests {
 
     #[test]
     fn api_arg_escapes_non_ascii() {
-        let arg = json!({ "path": "/café/日本/😀.pdf" });
+        let arg = json!({ "path": "/café/日本/😀.pdf\u{7f}" });
         let text = api_arg_json(&arg);
         assert!(text.is_ascii(), "{text}");
         assert_eq!(
             text,
-            r#"{"path":"/caf\u00e9/\u65e5\u672c/\ud83d\ude00.pdf"}"#
+            r#"{"path":"/caf\u00e9/\u65e5\u672c/\ud83d\ude00.pdf\u007f"}"#
         );
         let back: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(back, arg);

@@ -2,7 +2,6 @@
 name = "s3-dropbox-lambda"
 version = "2.0.0"
 edition = "2021"
-rust-version = "1.82"
 description = "AWS Lambda that publishes the Dossier PDFs from an S3 zip to a Dropbox app folder"
 license = "MIT"
 publish = false

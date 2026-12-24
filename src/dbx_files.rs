@@ -11,6 +11,9 @@ const ROOT_FOLDER: &str = "/";
 /// Dropbox accepts at most 1000 entries per finish batch.
 pub const MAX_FINISH_BATCH: usize = 1000;
 
+/// Dropbox accepts at most 150 MiB in one upload request; larger files are not supported.
+pub const MAX_UPLOAD_BYTES: usize = 150 * 1024 * 1024;
+
 /// What `dossier_main::update` needs from the destination.
 #[async_trait]
 pub trait Publisher: Send + Sync {
@@ -119,6 +122,13 @@ impl<A: DropboxApi> Publisher for DbxFiles<A> {
         if pdf_entries.is_empty() {
             tracing::info!("No PDF files to upload to Dbx");
             return Ok(());
+        }
+        if let Some(big) = pdf_entries.iter().find(|e| e.data.len() > MAX_UPLOAD_BYTES) {
+            bail!(
+                "{} is {} bytes; Dropbox accepts at most {MAX_UPLOAD_BYTES} bytes per upload",
+                big.filename,
+                big.data.len()
+            );
         }
         let mut finish_entries = Vec::with_capacity(pdf_entries.len());
         for entry in pdf_entries {

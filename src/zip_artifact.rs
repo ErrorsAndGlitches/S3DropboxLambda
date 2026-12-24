@@ -2,13 +2,14 @@
 
 use crate::manifest::{Manifest, MANIFEST_FILENAME};
 use anyhow::{anyhow, bail, Context, Result};
+use std::collections::HashSet;
 use std::io::{Cursor, Read};
 
-const PDF_SUFFIX: &str = "pdf";
+const PDF_SUFFIX: &str = ".pdf";
 
 /// Upper bound on the total uncompressed size of one zip. The Lambda holds everything in
 /// memory, so a runaway or malicious archive fails cleanly instead of exhausting memory.
-pub const MAX_UNCOMPRESSED_BYTES: u64 = 400 * 1024 * 1024;
+pub const MAX_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZipFileEntry {
@@ -56,6 +57,18 @@ pub fn read_zip_entries(bytes: &[u8], max_uncompressed: u64) -> Result<Vec<ZipFi
     Ok(entries)
 }
 
+/// A relative path with no empty, `.` or `..` segment that names a `.pdf` file. Manifest names
+/// become Dropbox paths (and `delete` is recursive on folders), so nothing else is accepted.
+pub fn is_valid_pdf_path(name: &str) -> bool {
+    name.ends_with(PDF_SUFFIX)
+        && !name.starts_with('/')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
+        && name
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."))
+}
+
 /// The PDFs and the manifest unpacked from one zip.
 #[derive(Debug)]
 pub struct DossierArtifact {
@@ -78,6 +91,24 @@ impl DossierArtifact {
             .ok_or_else(|| anyhow!("Did not find '{MANIFEST_FILENAME}' file in zip file"))?;
         let manifest =
             Manifest::parse(&manifest_data).context("the zip's .manifest is not valid")?;
+        let mut seen = HashSet::new();
+        for entry in &pdf_files {
+            if !seen.insert(entry.filename.as_str()) {
+                bail!("the zip contains {} more than once", entry.filename);
+            }
+        }
+        seen.clear();
+        for state in &manifest.file_states {
+            if !is_valid_pdf_path(&state.filename) {
+                bail!(
+                    "the manifest lists an invalid PDF path: {:?}",
+                    state.filename
+                );
+            }
+            if !seen.insert(state.filename.as_str()) {
+                bail!("the manifest lists {} more than once", state.filename);
+            }
+        }
         Ok(DossierArtifact {
             pdf_files,
             manifest,
@@ -96,8 +127,20 @@ impl DossierArtifact {
         &self.pdf_files
     }
 
+    /// Names in the old manifest that are gone from the new one. Old names that are not valid
+    /// PDF paths are skipped (and logged) rather than turned into Dropbox deletes.
     pub fn filenames_to_remove(&self, old_manifest: &Manifest) -> Vec<String> {
-        self.manifest.filenames_to_remove(old_manifest)
+        self.manifest
+            .filenames_to_remove(old_manifest)
+            .into_iter()
+            .filter(|name| {
+                let valid = is_valid_pdf_path(name);
+                if !valid {
+                    tracing::warn!("Ignoring invalid path in the current manifest: {name:?}");
+                }
+                valid
+            })
+            .collect()
     }
 
     /// PDFs whose manifest entry is new or changed, in zip order.
@@ -200,6 +243,76 @@ mod tests {
                 ]}"#,
             ),
         ]
+    }
+
+    fn artifact_with_manifest(names: &[&str], pdfs: &[&str]) -> anyhow::Result<DossierArtifact> {
+        let states: Vec<String> = names
+            .iter()
+            .map(|n| format!(r#"{{"filename":"{n}","md5sum":"m"}}"#))
+            .collect();
+        let mut entries: Vec<ZipFileEntry> =
+            pdfs.iter().map(|p| ZipFileEntry::new(*p, "")).collect();
+        entries.push(ZipFileEntry::new(
+            ".manifest",
+            format!(r#"{{"fileStates":[{}]}}"#, states.join(",")),
+        ));
+        DossierArtifact::from_entries(entries)
+    }
+
+    #[test]
+    fn valid_and_invalid_pdf_paths() {
+        for ok in [
+            "a.pdf",
+            "dir/a.pdf",
+            "d1/d2/a b.pdf",
+            "caf\u{e9}/\u{65e5}.pdf",
+        ] {
+            assert!(is_valid_pdf_path(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "/a.pdf",
+            "a.pdf/",
+            "dir",
+            "dir/",
+            "../a.pdf",
+            "a/../b.pdf",
+            "a//b.pdf",
+            "./a.pdf",
+            ".manifest",
+            "a\\b.pdf",
+            "a\nb.pdf",
+            "a.PDF",
+        ] {
+            assert!(!is_valid_pdf_path(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_with_an_invalid_path_rejects_the_zip() {
+        assert!(artifact_with_manifest(&["../x.pdf"], &[]).is_err());
+        assert!(artifact_with_manifest(&["folder"], &[]).is_err());
+    }
+
+    #[test]
+    fn duplicate_names_reject_the_zip() {
+        assert!(artifact_with_manifest(&["a.pdf", "a.pdf"], &["a.pdf"]).is_err());
+        assert!(artifact_with_manifest(&["a.pdf"], &["a.pdf", "a.pdf"]).is_err());
+    }
+
+    #[test]
+    fn invalid_names_in_the_old_manifest_are_never_deleted() {
+        let artifact = artifact_with_manifest(&["a.pdf"], &["a.pdf"]).unwrap();
+        let old = Manifest::new(vec![
+            FileState::new("a.pdf", "m"),
+            FileState::new("some-folder", "m"),
+            FileState::new("../x.pdf", "m"),
+            FileState::new("gone.pdf", "m"),
+        ]);
+        assert_eq!(
+            artifact.filenames_to_remove(&old),
+            vec!["gone.pdf".to_string()]
+        );
     }
 
     #[test]

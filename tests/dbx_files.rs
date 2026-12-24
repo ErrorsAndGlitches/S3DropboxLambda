@@ -313,3 +313,16 @@ async fn other_download_errors_are_not_treated_as_missing() {
     api.on_download(Err(DbxError::Other("HTTP 401".to_string())));
     assert!(fetch_current_manifest(&api).await.is_err());
 }
+
+#[tokio::test]
+async fn a_file_over_the_dropbox_request_limit_is_rejected_before_anything_is_sent() {
+    let files = DbxFiles::new(MockApi::new());
+    let big = ZipFileEntry::new(
+        "big.pdf",
+        vec![0u8; s3dropbox_lambda::dbx_files::MAX_UPLOAD_BYTES + 1],
+    );
+    let small = pdf_entry();
+    let err = files.upload_pdfs(&[&small, &big]).await.unwrap_err();
+    assert!(err.to_string().contains("big.pdf"), "{err}");
+    assert!(files.api().calls().is_empty());
+}

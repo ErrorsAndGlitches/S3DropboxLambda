@@ -52,7 +52,7 @@ IAM the execution role needs (and nothing else for AWS):
 * CloudWatch Logs on its own log group.
 
 The Lambda needs outbound HTTPS to `api.dropbox.com`, `api.dropboxapi.com` and `content.dropboxapi.com`. Memory: the
-zip is held in memory, so start at 512 MB. The Dropbox app needs the scopes `files.metadata.read`,
+zip is held in memory (at most 256 MiB uncompressed is accepted, and a zip near that needs about 1 GB), so start at 512 MB for typical zips. The Dropbox app needs the scopes `files.metadata.read`,
 `files.metadata.write`, `files.content.read` and `files.content.write` (access type: App folder).
 
 [Amazon S3 Event Notifications]: http://docs.aws.amazon.com/AmazonS3/latest/dev/NotificationHowTo.html
@@ -78,8 +78,8 @@ The first build compiles the AWS SDK and takes a while.
 
 ```
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
 ```
 
 All tests are offline: S3, SSM and Dropbox are mocked, and the HTTP client tests use a mock server on the loopback
