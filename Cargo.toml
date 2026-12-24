@@ -1,0 +1,53 @@
+[package]
+name = "s3-dropbox-lambda"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.82"
+description = "AWS Lambda that publishes the Dossier PDFs from an S3 zip to a Dropbox app folder"
+license = "MIT"
+publish = false
+
+[lib]
+name = "s3dropbox_lambda"
+path = "src/lib.rs"
+
+# The Lambda entry point. `cargo lambda build` builds this binary only.
+[[bin]]
+name = "s3-dropbox-lambda"
+path = "src/main.rs"
+
+# Local dry-run CLI (the equivalent of the old `sbt run-dossier`). Kept behind a
+# feature so that `cargo lambda build` does not build it.
+[[bin]]
+name = "dossier-cli"
+path = "src/bin/dossier_cli.rs"
+required-features = ["cli"]
+
+[features]
+cli = []
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+aws-config = "1.8.11"
+aws-sdk-s3 = "1.91.0"
+aws-sdk-ssm = "1.80.0"
+lambda_runtime = "1.0.2"
+percent-encoding = "2.3.2"
+reqwest = { version = "0.13.3", default-features = false, features = ["form", "json", "rustls"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.24"
+tokio = { version = "1.53.4", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+zip = { version = "5.0.1", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+wiremock = "0.6.5"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

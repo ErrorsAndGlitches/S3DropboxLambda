@@ -1,0 +1,261 @@
+//! Reads the build's zip (PDFs plus a `.manifest`) and decides what changed.
+
+use crate::manifest::{Manifest, MANIFEST_FILENAME};
+use anyhow::{anyhow, bail, Context, Result};
+use std::io::{Cursor, Read};
+
+const PDF_SUFFIX: &str = "pdf";
+
+/// Upper bound on the total uncompressed size of one zip. The Lambda holds everything in
+/// memory, so a runaway or malicious archive fails cleanly instead of exhausting memory.
+pub const MAX_UNCOMPRESSED_BYTES: u64 = 400 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZipFileEntry {
+    pub filename: String,
+    pub data: Vec<u8>,
+}
+
+impl ZipFileEntry {
+    pub fn new(filename: impl Into<String>, data: impl Into<Vec<u8>>) -> Self {
+        ZipFileEntry {
+            filename: filename.into(),
+            data: data.into(),
+        }
+    }
+}
+
+/// Reads every entry (directories included, with empty data) in archive order.
+pub fn read_zip_entries(bytes: &[u8], max_uncompressed: u64) -> Result<Vec<ZipFileEntry>> {
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).context("not a readable zip file")?;
+    let mut budget = max_uncompressed;
+    let mut entries = Vec::with_capacity(archive.len());
+    for index in 0..archive.len() {
+        let mut file = archive
+            .by_index(index)
+            .with_context(|| format!("unable to read zip entry #{index}"))?;
+        let name = file.name().to_string();
+        tracing::info!("Reading new zip entry: {name}");
+        let mut data = Vec::new();
+        // Read one byte past the budget so an over-limit entry is detected, not truncated.
+        let read = file
+            .by_ref()
+            .take(budget.saturating_add(1))
+            .read_to_end(&mut data)
+            .with_context(|| format!("unable to decompress zip entry {name}"))?;
+        if read as u64 > budget {
+            bail!("zip file is larger than the {max_uncompressed} byte limit once decompressed");
+        }
+        budget -= read as u64;
+        entries.push(ZipFileEntry {
+            filename: name,
+            data,
+        });
+    }
+    Ok(entries)
+}
+
+/// The PDFs and the manifest unpacked from one zip.
+#[derive(Debug)]
+pub struct DossierArtifact {
+    pdf_files: Vec<ZipFileEntry>,
+    manifest: Manifest,
+}
+
+impl DossierArtifact {
+    pub fn from_entries(entries: Vec<ZipFileEntry>) -> Result<Self> {
+        let mut pdf_files = Vec::new();
+        let mut manifest_data: Option<Vec<u8>> = None;
+        for entry in entries {
+            if entry.filename == MANIFEST_FILENAME {
+                manifest_data = Some(entry.data);
+            } else if entry.filename.ends_with(PDF_SUFFIX) {
+                pdf_files.push(entry);
+            }
+        }
+        let manifest_data = manifest_data
+            .ok_or_else(|| anyhow!("Did not find '{MANIFEST_FILENAME}' file in zip file"))?;
+        let manifest =
+            Manifest::parse(&manifest_data).context("the zip's .manifest is not valid")?;
+        Ok(DossierArtifact {
+            pdf_files,
+            manifest,
+        })
+    }
+
+    pub fn from_zip(bytes: &[u8]) -> Result<Self> {
+        Self::from_entries(read_zip_entries(bytes, MAX_UNCOMPRESSED_BYTES)?)
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    pub fn pdf_files(&self) -> &[ZipFileEntry] {
+        &self.pdf_files
+    }
+
+    pub fn filenames_to_remove(&self, old_manifest: &Manifest) -> Vec<String> {
+        self.manifest.filenames_to_remove(old_manifest)
+    }
+
+    /// PDFs whose manifest entry is new or changed, in zip order.
+    pub fn zip_file_entries_to_update(&self, old_manifest: &Manifest) -> Vec<&ZipFileEntry> {
+        let to_update: Vec<String> = self
+            .manifest
+            .files_to_update(old_manifest)
+            .into_iter()
+            .map(|f| f.filename)
+            .collect();
+        self.pdf_files
+            .iter()
+            .filter(|entry| to_update.contains(&entry.filename))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::FileState;
+    use std::io::Write;
+
+    fn zip_bytes(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn run_zip_test(entries: Vec<(String, Vec<u8>)>) {
+        let refs: Vec<(&str, Vec<u8>)> = entries
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.clone()))
+            .collect();
+        let read = read_zip_entries(&zip_bytes(&refs), MAX_UNCOMPRESSED_BYTES).unwrap();
+        assert_eq!(read.len(), entries.len());
+        for (entry, (name, data)) in read.iter().zip(entries.iter()) {
+            assert_eq!(&entry.filename, name);
+            assert_eq!(&entry.data, data);
+        }
+    }
+
+    #[test]
+    fn iterates_over_several_files_with_names_and_contents() {
+        run_zip_test(
+            (1..=5)
+                .map(|n| {
+                    (
+                        format!("file_{n}"),
+                        format!("This is the contents of file {n}").into_bytes(),
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    #[test]
+    fn decompresses_a_single_large_1mb_file() {
+        run_zip_test(vec![(
+            "some_file".to_string(),
+            (1..=1024 * 1024).map(|i| i as u8).collect(),
+        )]);
+    }
+
+    #[test]
+    fn reads_the_pdf_test_zip_with_directories_and_manifest() {
+        let bytes = include_bytes!("../tests/resources/test-files.zip");
+        let entries = read_zip_entries(bytes, MAX_UNCOMPRESSED_BYTES).unwrap();
+        assert_eq!(entries.len(), 8);
+        assert!(entries.iter().any(|e| e.filename == ".manifest"));
+    }
+
+    #[test]
+    fn rejects_a_zip_that_is_too_large_once_decompressed() {
+        let bytes = zip_bytes(&[("big", vec![0u8; 10_000])]);
+        assert!(read_zip_entries(&bytes, 9_999).is_err());
+        assert!(read_zip_entries(&bytes, 10_000).is_ok());
+    }
+
+    #[test]
+    fn rejects_bytes_that_are_not_a_zip() {
+        assert!(read_zip_entries(b"definitely not a zip", MAX_UNCOMPRESSED_BYTES).is_err());
+    }
+
+    fn test_entries() -> Vec<ZipFileEntry> {
+        vec![
+            ZipFileEntry::new("file-0.pdf", ""),
+            ZipFileEntry::new("folder-1/", ""),
+            ZipFileEntry::new("folder-1/file-1.pdf", ""),
+            ZipFileEntry::new(
+                ".manifest",
+                r#"{ "fileStates":[
+                { "filename": "file-0.pdf", "md5sum": "file-0-md5sum" },
+                { "filename": "folder-1/file-1.pdf", "md5sum": "file-1-md5sum" }
+                ]}"#,
+            ),
+        ]
+    }
+
+    #[test]
+    fn unpacks_pdfs_and_the_manifest() {
+        let artifact = DossierArtifact::from_entries(test_entries()).unwrap();
+        assert_eq!(
+            artifact.manifest(),
+            &Manifest::new(vec![
+                FileState::new("file-0.pdf", "file-0-md5sum"),
+                FileState::new("folder-1/file-1.pdf", "file-1-md5sum"),
+            ])
+        );
+        // directory entries are not PDFs
+        assert_eq!(artifact.pdf_files().len(), 2);
+    }
+
+    #[test]
+    fn a_missing_manifest_is_an_error() {
+        let result = DossierArtifact::from_entries(vec![
+            ZipFileEntry::new("file-0.pdf", ""),
+            ZipFileEntry::new("file-1.pdf", ""),
+        ]);
+        assert!(result.unwrap_err().to_string().contains(".manifest"));
+    }
+
+    #[test]
+    fn an_unparseable_manifest_is_an_error() {
+        let result =
+            DossierArtifact::from_entries(vec![ZipFileEntry::new(".manifest", "not json")]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn identical_manifest_has_no_differences() {
+        let artifact = DossierArtifact::from_entries(test_entries()).unwrap();
+        let old = artifact.manifest().clone();
+        assert!(artifact.filenames_to_remove(&old).is_empty());
+        assert!(artifact.zip_file_entries_to_update(&old).is_empty());
+    }
+
+    #[test]
+    fn different_manifest_gives_the_expected_differences() {
+        let artifact = DossierArtifact::from_entries(test_entries()).unwrap();
+        let old = Manifest::new(vec![
+            FileState::new("file-0.pdf", "file-0-old-md5sum"),
+            FileState::new("file-2.pdf", "file-2-md5sum"),
+        ]);
+        assert_eq!(
+            artifact.filenames_to_remove(&old),
+            vec!["file-2.pdf".to_string()]
+        );
+        let names: Vec<&str> = artifact
+            .zip_file_entries_to_update(&old)
+            .iter()
+            .map(|e| e.filename.as_str())
+            .collect();
+        assert_eq!(names, vec!["file-0.pdf", "folder-1/file-1.pdf"]);
+    }
+}
