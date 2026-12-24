@@ -83,6 +83,9 @@ impl DossierArtifact {
         let mut manifest_data: Option<Vec<u8>> = None;
         for entry in entries {
             if entry.filename == MANIFEST_FILENAME {
+                if manifest_data.is_some() {
+                    bail!("the zip contains more than one '{MANIFEST_FILENAME}'");
+                }
                 manifest_data = Some(entry.data);
             } else if entry.filename.ends_with(PDF_SUFFIX) {
                 pdf_files.push(entry);
@@ -157,15 +160,29 @@ impl DossierArtifact {
     /// Names in the old manifest that are gone from the new one. Old names that are not valid
     /// PDF paths are skipped (and logged) rather than turned into Dropbox deletes.
     pub fn filenames_to_remove(&self, old_manifest: &Manifest) -> Vec<String> {
+        // Dropbox deletes are case-insensitive: deleting `A.pdf` would remove the `a.pdf` the
+        // new manifest keeps, so such names are not deleted (the kept file is the same path).
+        let kept: HashSet<String> = self
+            .manifest
+            .file_states
+            .iter()
+            .map(|f| f.filename.to_lowercase())
+            .collect();
         self.manifest
             .filenames_to_remove(old_manifest)
             .into_iter()
             .filter(|name| {
-                let valid = is_valid_pdf_path(name);
-                if !valid {
+                if !is_valid_pdf_path(name) {
                     tracing::warn!("Ignoring invalid path in the current manifest: {name:?}");
+                    return false;
                 }
-                valid
+                if kept.contains(&name.to_lowercase()) {
+                    tracing::info!(
+                        "Not deleting {name}: the new manifest keeps it in another case"
+                    );
+                    return false;
+                }
+                true
             })
             .collect()
     }
@@ -348,6 +365,25 @@ mod tests {
         // Otherwise the entry's md5 would be recorded and the PDF never published.
         let err = artifact_with_manifest(&["a.pdf", "b.pdf"], &["a.pdf"]).unwrap_err();
         assert!(err.to_string().contains("b.pdf"), "{err}");
+    }
+
+    #[test]
+    fn two_manifests_in_the_zip_reject_it() {
+        let entries = vec![
+            ZipFileEntry::new(".manifest", r#"{"fileStates":[]}"#),
+            ZipFileEntry::new(".manifest", r#"{"fileStates":[]}"#),
+        ];
+        assert!(DossierArtifact::from_entries(entries).is_err());
+    }
+
+    #[test]
+    fn a_name_kept_in_another_case_is_not_deleted() {
+        let artifact = artifact_with_manifest(&["a.pdf"], &["a.pdf"]).unwrap();
+        let old = Manifest::new(vec![
+            FileState::new("A.pdf", "m"),
+            FileState::new("a.pdf", "m"),
+        ]);
+        assert!(artifact.filenames_to_remove(&old).is_empty());
     }
 
     #[test]

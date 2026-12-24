@@ -42,10 +42,11 @@ where
 
     let to_remove = artifact.filenames_to_remove(current_manifest);
     let to_update = artifact.zip_file_entries_to_update(current_manifest);
+    // Invariant from DossierArtifact::from_entries; checked so a future break fails loudly.
     let changed = artifact.manifest().files_to_update(current_manifest).len();
     if to_update.len() != changed {
         bail!(
-            "{changed} manifest entries changed but only {} PDFs match them; refusing to publish",
+            "{changed} changed manifest entries but {} matching PDFs; refusing to publish",
             to_update.len()
         );
     }
